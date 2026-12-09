@@ -1,5 +1,6 @@
 import React from 'react';
 import * as Sentry from '@sentry/react';
+import { captureBoundaryException } from './errorBoundaryReporting';
 import './ErrorBoundary.css';
 
 class ErrorBoundary extends React.Component {
@@ -33,15 +34,11 @@ class ErrorBoundary extends React.Component {
       errorCount: this.state.errorCount + 1
     });
 
-    // Optional: Send to error tracking service like Sentry
-    try {
-      const client = Sentry.getCurrentHub().getClient();
-      if (client) {
-        Sentry.captureException(error, { extra: errorInfo });
-      }
-    } catch (e) {
-      // Sentry not initialized or configured, skip error reporting
-    }
+    // Report to Sentry when a DSN is configured. Emits exactly one event
+    // per boundary instance (carrying this instance's component stack)
+    // without modifying the caught error or its stack. When reporting is
+    // not configured, nothing is sent and the fallback UI below still shows.
+    captureBoundaryException(Sentry, error, errorInfo);
   }
 
   handleReset = () => {

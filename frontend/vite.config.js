@@ -2,6 +2,63 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { sentryVitePlugin } from '@sentry/vite-plugin';
 import { VitePWA } from 'vite-plugin-pwa';
+import { readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+
+// Source maps are generated for Sentry but must never ship in the published
+// bundle. The Sentry plugin injects debug ids and uploads the maps during
+// `writeBundle`; this plugin then runs in `closeBundle` (which Rollup only
+// invokes after every output's `writeBundle` hooks have finished) and
+// removes every standalone .map file plus any lingering sourceMappingURL
+// comment from the emitted JS/CSS, whether or not the upload was enabled.
+const stripSourceMapsFromDist = () => {
+  let outDir;
+
+  const walk = async (dir, visit) => {
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return; // dist may not exist if the build failed earlier
+    }
+    await Promise.all(
+      entries.map(async (entry) => {
+        const path = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          await walk(path, visit);
+        } else if (entry.isFile()) {
+          await visit(path);
+        }
+      }),
+    );
+  };
+
+  return {
+    name: 'strip-source-maps-from-dist',
+    apply: 'build',
+    configResolved(config) {
+      outDir = join(config.root, config.build.outDir);
+    },
+    async closeBundle() {
+      if (!outDir) return;
+      await walk(outDir, async (path) => {
+        if (path.endsWith('.map')) {
+          await rm(path, { force: true });
+          return;
+        }
+        if (path.endsWith('.js') || path.endsWith('.css')) {
+          const code = await readFile(path, 'utf8');
+          const stripped = code
+            .replace(/^[ \t]*\/\/# sourceMappingURL=\S+[ \t]*(\r?\n|$)/gm, '')
+            .replace(/^[ \t]*\/\*# sourceMappingURL=[^*]*\*\/[ \t]*(\r?\n|$)/gm, '');
+          if (stripped !== code) {
+            await writeFile(path, stripped);
+          }
+        }
+      });
+    },
+  };
+};
 
 // https://vite.dev/config/
 export default defineConfig({
@@ -42,6 +99,9 @@ export default defineConfig({
         ]
       },
       workbox: {
+        // Never emit service-worker source maps or sourceMappingURL comments
+        // into the published bundle.
+        sourcemap: false,
         // Remove precache entries from previous deployments so old chunk names
         // are not kept around after a new release becomes active.
         cleanupOutdatedCaches: true,
@@ -88,11 +148,18 @@ export default defineConfig({
         authToken: process.env.SENTRY_AUTH_TOKEN,
         // Disable if no auth token provided
         disable: !process.env.SENTRY_AUTH_TOKEN,
+        // Don't phone home plugin usage stats; keeps builds hermetic
+        telemetry: false,
       }),
+    // Must run after the Sentry plugin: it deletes the uploaded .map files
+    // and strips sourceMappingURL comments from the published JS/CSS.
+    stripSourceMapsFromDist(),
   ].filter(Boolean),
   envDir: '../',
   build: {
-    // Generate source maps for Sentry
+    // Generate source maps for Sentry. They are uploaded during the build
+    // and then removed from dist by stripSourceMapsFromDist, so the
+    // published bundle never contains them.
     sourcemap: true,
     rollupOptions: {
       output: {
